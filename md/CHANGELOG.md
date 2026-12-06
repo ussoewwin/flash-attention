@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.4 - 2026-12-06
+
+- **Summary:** Fork release **v1.8.4** / package **`flash_attn` 2.9.2.post3** - upstream sync merge (`a3a9dfa9` -> `cee70605`, 72 commits, landed 2026-10-29 -> 2026-12-04). This round delivers the largest FA2 improvement set since the fork began tracking upstream:
+  - **FA2 GQA decode speedup (#3211):** packed GQA decode (`seqlen_q == 1`, head dim <= 128, <= 64 Q heads per KV head) now runs the split-KV kernel (`kBlockM = 64`) - 4-49% less decode kernel time on A100/H100/B200, outputs bitwise identical; head dim 256, explicit `num_splits`, and non-decode calls keep the standard kernel.
+  - **FA2 64-bit offset hardening (#3101, #3169, #3170):** split-KV K/V/accumulator block steps and offsets, `softmax_lse`/`softmax_d` offsets, and attention-probs offsets no longer wrap negative past 2^31 elements (illegal memory access prevention for large-batch / long-sequence runs); empty query blocks now write LSE at the unpadded offset instead of corrupting another head's rows.
+  - **FA2 robustness fixes (#3282, #3102, #3092):** zero `seqlen_q`/`seqlen_k` guarded before CUDA kernel launches (output/dq zeroed, no kernel launch); `cache_batch_idx` length validated against `batch_size`; `Is_even_MN` kernels no longer dispatched with `leftpad_k`/`seqused_k` set (keys past each sequence's end no longer enter the softmax).
+  - **Fork preservation (verified by diff):** `softmax.h` A-1 rescale threshold + FA4-style max lagging, `utils.h` packed `fma_f32x2`, `flash_fwd_kernel.h` `RescaleThreshold=8.0f` call sites, 24 `split_align` kernels, MSVC `/Zc:preprocessor` + `-D_USE_MATH_DEFINES`, `setup.py` fork arch policy (sm_89, sm_121 via `compute_120f`, Thor exclusion), `WindowsWhlBuilder_cuda*.bat`, and the zero-CI policy are all intact.
+  - **Version bump:** package version updated from `2.9.2.post2` to **`2.9.2.post3`** in `flash_attn/__init__.py` and `setup2.py`.
+- **Release notes:** [v1.8.4 Release (GitHub)](https://github.com/ussoewwin/flash-attention/releases/tag/v1.8.4)
 ## v1.8.3 - 2026-10-30
 
 - **Summary:** Fork release **v1.8.3** / package **`flash_attn` 2.9.2.post2** - upstream sync merge (`76d93310` -> `a3a9dfa9`, 16 commits) and PyTorch **2.15.0+cu134** (Python 3.14, CUDA 13.4) MSVC Windows compatibility integration:
