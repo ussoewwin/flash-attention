@@ -1,6 +1,6 @@
 # Plan A-1 / A-2 Refinements (post-implementation review)
 
-**Status:** draft
+**Status:** applied — every refinement closed against the tree as of 2026-12-13 (see §3 and §7.8)
 **Scope:** revisions only for Plans A-1 and A-2 of `AI/FA2_BACKPORT_FROM_FA4_PLAN.md`.
 **Assumption:** A-1 and A-2 are already applied in `csrc/flash_attn/src/softmax.h` (single-source for FA2) and the four `Is_first=false` call sites in `csrc/flash_attn/src/flash_fwd_kernel.h`.
 
@@ -73,7 +73,7 @@ The plan's claim that A-2 also covers `max_scale_exp2_sum` is moot because nothi
 
 ### 1.4 SASS verification status
 
-The original plan §6 Phase-1 exit criterion and §8.2 inspection row require a SASS check confirming `FFMA.X2` appears inside `scale_apply_exp2` on the sm_120 binary. As of this document, the check is performed manually; no automated `bench/check_sass_gates.py` exists in the tree. See R5 below.
+The original plan §6 Phase-1 exit criterion and §8.2 inspection row require a SASS check confirming `FFMA.X2` appears inside `scale_apply_exp2` on the sm_120 binary. The automated gate now exists as `bench/check_sass_gates.py` (A-2-R5, applied); it parses `cuobjdump --dump-sass` and exits non-zero when the `a2` gate finds `FFMA.X2` absent from `scale_apply_exp2`, or the `b1` gate finds `MUFU.EX2` absent when B-1 is enabled. `--arch sm_120` is the default. Manual inspection remains documented in `md/2.9.0_COMPLETE_TEST_AND_VALIDATION_GUIDE.md` §11.
 
 ---
 
@@ -275,18 +275,20 @@ A reference implementation can follow `md/2.9.0_COMPLETE_TEST_AND_VALIDATION_GUI
 
 ## 3. Priority and ordering
 
-If applied in a single commit series, the recommended order is:
+**Status (2026-12-13): all eight items below are applied in the current tree; the ordering is retained as the record of how they were sequenced.**
 
-1. **A-2-R1** (dead-code removal + plan correction) — clears the largest factual ambiguity. Touches `csrc/flash_attn/src/softmax.h` and `AI/FA2_BACKPORT_FROM_FA4_PLAN.md`.
-2. **A-2-R3** (move `fma_f32x2` to `utils.h`) — needed before R4 and before B-1/B-2 are designed against the wrong location.
-3. **A-2-R4** (`UNFUSE_FMA` compile-time message) — lives in `utils.h` next to the helper after R3.
-4. **A-2-R2** (`static_assert(N1 % 2 == 0)` + dead-tail removal) — `softmax.h` change.
-5. **A-1-R1** (named `kSoftmaxRescaleSkipThreshold` constant) — `softmax.h` change.
-6. **A-1-R2** (`static_assert(!(Is_first && Use_rescale_threshold))`) — same file.
-7. **A-1-R3**, **A-2-R6** (comment polish) — last; no code.
-8. **A-2-R5** (`bench/check_sass_gates.py`) — separate add-only commit; no impact on the kernel binary.
+| # | Refinement | File(s) | Status |
+|---|---|---|---|
+| 1 | **A-2-R1** dead-code removal + plan correction | `softmax.h`, `AI/FA2_BACKPORT_FROM_FA4_PLAN.md` | Applied — `max_scale_exp2_sum` has 0 occurrences in `softmax.h`; the plan's misattribution rows were rewritten (§11.4). |
+| 2 | **A-2-R3** move `fma_f32x2` to `utils.h` | `utils.h`, `softmax.h` | Applied — the helper is defined in `utils.h`; `softmax.h` calls it. |
+| 3 | **A-2-R4** `UNFUSE_FMA` compile-time message | `utils.h` | Applied — `#pragma message` guarded by `defined(UNFUSE_FMA)` and `__CUDA_ARCH__ >= 1000`. |
+| 4 | **A-2-R2** `static_assert(N1 % 2 == 0)` + dead-tail removal | `softmax.h` | Applied — the assertion is present; the odd tail loop is gone. |
+| 5 | **A-1-R1** named threshold constant | `softmax.h` | **Superseded by Delta 1** — the threshold became the `float RescaleThreshold` template parameter and the file-scope constant was deleted (§7.2). |
+| 6 | **A-1-R2** `static_assert(!(Is_first && RescaleThreshold > 0.0f))` | `softmax.h` | Applied — guard present immediately after the template signature. |
+| 7 | **A-1-R3**, **A-2-R6** comment polish | `softmax.h` | Applied — max-lagging rationale in-source (Delta 5+6); bwd-side coverage documented above `scale_apply_exp2`. |
+| 8 | **A-2-R5** `bench/check_sass_gates.py` | `bench/` | Applied — script present (8.5 KB) with `a2` / `b1` gates and `--arch` defaulting to `sm_120`. |
 
-Steps 1–7 produce a bit-identical kernel binary modulo the trivial dead-function removal in step 1 and the modified `softmax.h` source (no instantiated code path changes). Step 8 is build-time tooling.
+None of items 1–8 changes the kernel binary: item 1 deletes a never-instantiated function, items 2–7 are refactors and compile-time guards, and item 8 is build-time tooling.
 
 ---
 
@@ -430,10 +432,21 @@ Accuracy is unaffected: all 28 accuracy + 10 edge cases pass comfortably.
 
 Full details: `md/2.9.2.post1_COMPLETE_TEST_AND_VALIDATION_GUIDE.md`.
 
-### 7.8 Refinements Still Pending
+### 7.8 Refinement Status (updated 2026-12-13)
 
-| Refinement | Status | Note |
+All refinements in §2 are resolved. This table replaces the earlier "Still Pending" list, which had gone stale against the tree.
+
+| Refinement | Status | Evidence in the current tree |
 |---|---|---|
-| A-2-R1 | **Not applied.** `max_scale_exp2_sum` dead code still present; plan misattribution not yet corrected. | Low priority; no binary impact. |
-| A-1-R3 | **Not applied (superseded).** Comment was updated with max-lagging text instead (Delta 5+6). |
-| A-2-R5 | **Partial.** `bench/check_sass_gates.py` exists but needs sm_120 support. |
+| A-1-R1 | **Superseded** by Delta 1 (§7.2): the threshold is the `float RescaleThreshold` template parameter, so no file-scope constant is needed. | `softmax.h` carries no `kSoftmaxRescaleSkipThreshold`; the four `Is_first=false` call sites pass `/*RescaleThreshold=*/8.0f`. |
+| A-1-R2 | **Applied.** | `static_assert(!(Is_first && RescaleThreshold > 0.0f), ...)` follows the template signature. |
+| A-1-R3 | **Applied (as Delta 5+6).** | The skip-cascade and max-lagging rationale is in-source above `softmax_rescale_o`. |
+| A-2-R1 | **Applied.** | `max_scale_exp2_sum` has 0 occurrences in `softmax.h`; the plan's misattribution rows were corrected (§11.4). |
+| A-2-R2 | **Applied.** | `static_assert(N1 % 2 == 0, ...)` in `scale_apply_exp2`; no odd-length tail loop. |
+| A-2-R3 | **Applied.** | `fma_f32x2` is defined in `utils.h`; `softmax.h` calls it. |
+| A-2-R4 | **Applied.** | `#pragma message` for `UNFUSE_FMA` on sm_100+ sits next to the helper in `utils.h`. |
+| A-2-R5 | **Applied.** | `bench/check_sass_gates.py` with `a2` / `b1` gates; `--arch` defaults to `sm_120`. |
+| A-2-R6 | **Applied.** | `scale_apply_exp2`'s comment names both the fwd and the `Scale_max=false` bwd caller. |
+
+Plans A-3, B-1, B-2 and C-1 of `AI/FA2_BACKPORT_FROM_FA4_PLAN.md` remain unimplemented and are tracked in that document (§5, §6), not here.
+

@@ -13,6 +13,8 @@
 
 ## 1. Executive Summary
 
+**Current package version in this fork: `2.9.2.post3` (fork release v1.8.4).** The history below records the state at each earlier version; the fork has since absorbed upstream `cee70605` (v1.8.4) and `0ec99dcc`, with no FA-2 kernel-behaviour change (`csrc/flash_attn/src` differs from upstream only in the A-1/A-2 lines and comments).
+
 The official `Dao-AILab/flash-attention` repository has effectively ceased active FA2 development and routes all new optimization effort into FA3 (Hopper) and FA4 (CuTeDSL, Blackwell+). FA4 is Linux-only at runtime due to the native CuTeDSL shared-objects shipped only as `manylinux` wheels (`nvidia-cutlass-dsl-libs-base` / `nvidia-cutlass-dsl-libs-cu13`). This fork therefore still has long-term value: an FA2 C++/CUDA kernel that builds natively on Windows with PyTorch 2.10+/CUDA 13.0+.
 
 FA2's kernel is built on `SM80_16x8x16` MMA and `cp.async`, both of which are forward-compatible: the same binary runs on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120. It works on the operator's RTX 5060 Ti (sm_120), but does not exploit any Blackwell-only instruction (`fma.f32x2`, `add.f32x2`, `WGMMA`, `TMA`, `UMMA`, `TMEM`).
@@ -213,7 +215,11 @@ This section is the table-of-contents for §7 (detailed design) and §8 (validat
 | 2 | A-3, B-1, B-2 | Phase 1 merged **and** SASS gate satisfied | A-3 ships byte-identical at default. B-1 sm_120 improvement on at least one (hdim, seqlen) cell with per-element softmax relative error ≤ 5e-5 and end-to-end logits cosine ≥ 0.9995. B-2 has its (`freq`, `res`, `start`) defaults documented and benchmarked. **SASS gate:** B-1's `exp2f_emu_x2` path also emits `FFMA.X2` on sm_120 when enabled. |
 | 3 | C-1 | Phase 2 merged | hdim-bucketed retune yields ≥ 5% on sm_120 for any (hdim, seqlen) cell with no regression on sm_80. |
 
-Phase 1 is already substantially complete (A-1 and A-2 are in the working tree); the SASS gate is the remaining Phase-1 exit criterion. Phase 0 measurement scaffolding has **not** been built yet and is a prerequisite for objectively gating Phase 2.
+**Phase status (2026-12-13, measured against the tree).** Phase 1 is complete: A-1 and A-2 are in `csrc/flash_attn/src/softmax.h` and the four `Is_first=false` call sites, and the SASS gate exists as `bench/check_sass_gates.py` (`a2` gate looks for `FFMA.X2` in `scale_apply_exp2`, `b1` gate for `MUFU.EX2`; `--arch` defaults to `sm_120`). The A-1 / A-2 refinement follow-ups are all closed (`AI/A1_A2_REFINEMENTS_PLAN.md` §3, §7.8).
+
+Phase 2 has **not** started: A-3 has no `Max_offset` template parameter, and no `exp2` polynomial path (B-1) or SFU/polynomial mixed mode (B-2) exists in `softmax.h`. Phase 3 (C-1) has not started either; `kernel_traits.h` still carries the sm_80-era block sizes.
+
+Phase 0 measurement scaffolding has **not** been built: `bench/` contains only `check_sass_gates.py`, so the Phase-1 numeric criteria (sm_80 regression ≤ 1%, sm_120 improvement in any cell) and the Phase-2 / Phase-3 gating measurements have no harness yet. Phase 0 is the prerequisite for entering Phase 2.
 
 ### 6.1 Sequencing constraints
 
@@ -699,6 +705,21 @@ Same files as Plan A-1 (A-1 and A-2 were applied in the same edit session). The 
 
 Backup: `D:\USERFILES\_backups\flash-attention_20260513_092006\__init__.py.orig`.
 
+
+### 11.6 2026-09-04 to 2026-12-13 — upstream sync rounds v1.8 through v1.8.4
+
+Each fork release below merged official `Dao-AILab/flash-attention` `main` while keeping A-1 / A-2 and the Windows build customizations. **No upstream commit in this span changes the FA-2 kernel behaviour**: `git diff <upstream> main -- csrc/flash_attn/src` reports only the A-1 / A-2 lines, the `M_LOG2E` fallback in `utils.h`, and comment/`#include` differences.
+
+| Fork release | Upstream range | Commits | Package version | FA-2 kernel change |
+|---|---|---|---|---|
+| v1.8 | `ce088ab` → same tip | sync round | `2.9.2.post2` | none |
+| v1.8.1 | — | CUTLASS submodule → v4.6.2 | `2.9.2.post2` | none |
+| v1.8.2 | `ce088ab` → `76d93310` | 47 | `2.9.2.post2` | none: `csrc/flash_attn/` byte-identical to v1.8.1. The FA-2-visible changes are build-system only (dynamic `cxx_standard`, MSVC `/permissive` host-compiler flag, `supported_archs` bookkeeping). |
+| v1.8.3 | `76d93310` → `a3a9dfa9` | 16 | `2.9.2.post2` | #2984 paged-KV CUDA-graph capture (`flash_api.cpp`, host side) |
+| v1.8.4 | `a3a9dfa9` → `cee70605` | 72 | `2.9.2.post3` | #3211 GQA decode split-KV routing for head dim <= 128 (4–49 % decode kernel time on A100/H100/B200, bitwise-identical outputs); #3101 / #3169 / #3170 64-bit offset widening (split-KV block steps and accumulators, `softmax_lse` / `softmax_d`, attention probs, empty-block LSE offset); #3282 zero `seqlen_q` / `seqlen_k` guard; #3102 `cache_batch_idx` length check; #3092 no `Is_even_MN` dispatch with `leftpad_k` / `seqused_k` |
+| (post-v1.8.4, unpushed at time of writing) | `cee70605` → `0ec99dcc` | 14 | `2.9.2.post3` | comment typos only (`kernel_traits.h`, `mask.h`) |
+
+The A-1 / A-2 refinements listed in `AI/A1_A2_REFINEMENTS_PLAN.md` §2 are all closed as of this entry; see that document §3 and §7.8 for the per-item evidence. Plans A-3, B-1, B-2 (Phase 2) and C-1 (Phase 3) remain unimplemented, and Phase 0 measurement scaffolding is still absent (§6).
 
 ### 11.5 2026-08-12 — 2.9.2.post1 Delta 1+4+5+6 applied
 
