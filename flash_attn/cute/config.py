@@ -1000,6 +1000,21 @@ def is_2cta_eligible(
     )
 
 
+def prefers_block_sparse_clc(inputs: FwdHeuristicInputs, *, num_splits: int) -> bool:
+    """Whether a block-sparse forward runs CLC by default.
+
+    Block-sparse work per tile is data dependent, so we are as permissive as possible with
+    dynamic scheduling, which measured good performance wins in this setting (GB300, flex
+    block masks at hd 128 and 192/128).
+    """
+    return (
+        inputs.device_capacity == 10
+        and inputs.use_block_sparsity
+        and not inputs.is_varlen
+        and num_splits == 1
+    )
+
+
 def can_use_static_persistent(
     inputs: FwdHeuristicInputs,
     *,
@@ -1012,7 +1027,13 @@ def can_use_static_persistent(
     """Whether static persistence supports this tile mapping."""
     if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
         return False
-    dense_noncausal = not inputs.causal and not inputs.local and not inputs.is_varlen_q
+    # Block-sparse work per tile is data dependent; see prefers_block_sparse_clc.
+    dense_noncausal = (
+        not inputs.causal
+        and not inputs.local
+        and not inputs.is_varlen_q
+        and not inputs.use_block_sparsity
+    )
     single_m_block = (
         inputs.packed_max_seqlen_q <= q_stage * tile_m
         and (not inputs.has_cu_seqlens_q or inputs.has_max_seqlen_q_hint)
@@ -1178,6 +1199,8 @@ def select_lpt_global(
         )
         and not inputs.local
         and not inputs.is_varlen
+        # Measured on dense causal only.
+        and not inputs.use_block_sparsity
         and num_tiles <= _GLOBAL_LPT_MAX_TILES_PER_SM * inputs.num_sms
     )
 
@@ -1887,10 +1910,12 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         num_n_blocks=num_n_blocks,
         is_split_kv=is_split_kv,
     )
-    # CLC runs by default only on measured cells; explicit configs may choose it elsewhere.
+    # CLC runs by default only on measured dense causal cells and on block-sparse calls;
+    # explicit configs may choose it elsewhere.
     default_clc, _ = causal_clc_policy(
         inputs, num_splits=num_splits, q_stage=q_stage, use_2cta_instrs=use_2cta_instrs
     )
+    default_clc = default_clc or prefers_block_sparse_clc(inputs, num_splits=num_splits)
     use_clc_scheduler = (
         is_sm100_family
         and (tuned.clc or default_clc)
@@ -2203,6 +2228,20 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
+        if capacity == 9:
+            smem_bytes = sm90_fwd_tile_smem_bytes(
+                config.tile_m,
+                config.tile_n,
+                config.mma_pv_is_rs,
+                inputs.head_dim,
+                inputs.head_dim_v,
+            )
+            if smem_bytes > SM90_SMEM_BYTES:  # otherwise the launch fails (cudaErrorInvalidValue)
+                raise ValueError(
+                    f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                    f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                    f"memory; SM90 provides {SM90_SMEM_BYTES}"
+                )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
@@ -3570,6 +3609,31 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_tile_smem_bytes(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    As the interface builds it: num_stages=2, Q_in_regs=False, 2-byte elements.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 2
+    tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * tile_hdim * element_bytes, 1024),  # sQ
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for size, align in buffers:
+        total = round_up(total, align) + size
+    return round_up(total, 1024)  # the struct's size is a multiple of its alignment
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:

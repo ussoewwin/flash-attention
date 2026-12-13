@@ -15,6 +15,7 @@ from flash_attn.cute.config import (
     SM100_SMEM_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
+    MlaFwdConfig,
     PvNormalizer,
     Sm90Registers,
     Sm100Registers,
@@ -27,6 +28,8 @@ from flash_attn.cute.config import (
     sm100_fwd_smem_bytes,
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
+    SM90_SMEM_BYTES,
+    sm90_fwd_tile_smem_bytes,
     validate_fwd_config,
 )
 
@@ -1235,3 +1238,51 @@ def test_sm107_native_pv_schedule_follows_its_table(pv_normalizer, causal, head_
                     or other_config.sm_stats_early)
         with pytest.raises(ValueError, match="need sm_107 native MXFP8 PV"):
             validate_fwd_config(replace(other_config, sm_stats_early=True), other)
+
+
+@pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
+def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
+    # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
+    # gives Q tiles different amounts of work; an up-front static split would idle SMs.
+    dense = select_fwd_config(make_inputs(**dims))
+    sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
+    assert dense.is_static_persistent and not dense.use_clc_scheduler
+    assert sparse.use_clc_scheduler and not sparse.is_static_persistent
+    # Global LPT was measured on dense causal only; few tiles per SM would otherwise enable it.
+    few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
+    causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
+    assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+# H100: at head dim 256, (128, 80) launches; (128, 128) failed at launch (cudaErrorInvalidValue).
+@pytest.mark.parametrize(("tile", "smem_bytes"), [((128, 80), 230400), ((128, 128), 328704)])
+def test_sm90_fwd_rejects_tile_over_shared_memory(tile, smem_bytes):
+    inputs = make_inputs(device_arch=90, **_HD256)
+    inputs = inputs._replace(requested_tile_m=tile[0], requested_tile_n=tile[1])
+    assert sm90_fwd_tile_smem_bytes(*tile, True, 256, 256) == smem_bytes
+    if smem_bytes <= SM90_SMEM_BYTES:
+        config = select_fwd_config(inputs)
+        assert (config.tile_m, config.tile_n, config.mma_pv_is_rs) == (*tile, True)
+    else:
+        with pytest.raises(ValueError, match=f"needs {smem_bytes} bytes of shared memory"):
+            select_fwd_config(inputs)
+
+
+@pytest.mark.parametrize(
+    "config,changes",
+    [
+        (select_fwd_config(make_inputs()), {}),
+        (select_fwd_config(make_inputs(**_PADDED_VARLEN)), {"use_dynamic_varlen": False}),
+        (select_fwd_config(make_inputs(device_arch=90)), {}),
+        (
+            MlaFwdConfig(kernel="2cta", tile_m=128, tile_n=128, q_stage=1, num_splits=4,
+                         pack_gqa=False, use_clc_scheduler=False, s_ahead=False),
+            {"tile_m": 0, "q_stage": 0, "num_splits": 2},
+        ),
+    ],
+    ids=["base", "dynamic_varlen", "sm90", "mla"],
+)
+def test_fwd_codegen_config_is_cached(config, changes):
+    key_config = interface.fwd_codegen_config(config)
+    assert key_config == replace(config, **changes)
+    assert interface.fwd_codegen_config(config) is key_config
