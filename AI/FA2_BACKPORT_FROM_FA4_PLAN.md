@@ -28,7 +28,7 @@ This plan defines five backport-from-FA4 optimizations, all of which preserve th
 | A-3 | `max_offset` bias scaffold on softmax exponent (default `0`, byte-identical) | 2 | Planned |
 | B-1 | `exp2` polynomial emulation switchover (Sollya minimax + packed asm) | 2 | Planned |
 | B-2 | `MUFU.EX2` + polynomial mixed mode on sm_100+ (3-parameter freq/res/start) | 2 | Planned |
-| A-5 | packed `mul.f32x2` in the `normalize_softmax_lse` output loop (sm_100+ guarded; see §17.2) | 3 | Planned |
+| A-5 | packed `mul.f32x2` in the `normalize_softmax_lse` output loop (**sm_100 only**; no SASS effect on sm_120/121, see §17.2 / §17.7) | 3 | Planned (low value) |
 | C-1 | hdim-bucketed block-size retuning for sm_120 / sm_100 | 3 | Planned |
 
 A-4 (packed `fmax_reduce` / `fadd_reduce`, §14.2) belongs to Phase 1 and is listed in the §14.7 phase table rather than here.
@@ -758,14 +758,16 @@ See `md/2.9.2.post1_COMPLETE_TEST_AND_VALIDATION_GUIDE.md` for full details.
 ### 11.4 Pending
 
 - Phase 0 measurement harness (`bench/fa2_baseline.py`)
-- Phase 0 SASS-gate enforcement script (`bench/check_sass_gates.py`) — parses `cuobjdump --dump-sass` and validates A-2 / B-1 emit `FFMA.X2`
+- Phase 0 SASS-gate enforcement script (`bench/check_sass_gates.py`) — **script exists** (`a2` / `b1` gates); its `a2` gate still searches for `FFMA.X2`, a mnemonic that §17.7 shows is not emitted. Fix the string and the target arch, then run it to a pass.
 - Plan A-3 commit (`max_offset` bias scaffold; default `MaxOffsetMilli=0` keeps binary byte-identical)
 - Plan B-1 commit (Sollya `POLY_EX2` polynomial + `exp2f_emu` / `exp2f_emu_x2`)
 - Plan B-2 commit (3-parameter mixed mode `Ex2EmuFreq` / `Ex2EmuRes` / `Ex2EmuStartFrg`)
 - Plan C-1 commit (`Flash_fwd_kernel_traits_blackwell` family + `FLASH_FWD_USE_BLACKWELL_TRAITS` gate)
-- Plan A-5 commit (packed `mul.f32x2` in `normalize_softmax_lse`; see §17.2) — only after A-4 lands in the same file
+- Plan A-5 commit (packed `mul.f32x2` in `normalize_softmax_lse`; see §17.2) — sm_100 only; **no SASS effect on sm_120/121** (§17.7). Low value.
 - A-6 precondition on A-4 (`fadd_reduce` requires a row length that is a multiple of 8; see §17.3) — resolve before or with A-4
 - Validation results table (per §8) populated against the operator's RTX 5060 Ti
+
+Correction of record: §17.7 — packed `f32x2` PTX lowers to two scalar instructions on sm_120 / sm_121 (measured with CUDA 13.4 on a standalone probe); the `FFMA.X2` string in `check_sass_gates.py` is not a real mnemonic. Re-state the sm_120 claims and gates of A-2 / A-4 before relying on them.
 
 Closed as no-op: D-1 (§17.4 — `1/sum` already lowers to `MUFU.RCP` under `--use_fast_math`; no reciprocal plan needed).
 
@@ -2118,9 +2120,11 @@ This section records a read-only comparison of the **current** `flash_attn/cute/
 
 Re-measured on 2026-12-14: FA2's `csrc/flash_attn/src/` still contains **zero** occurrences of `fmax_3way`, `add.f32x2`, `exp2f_emu` or `poly_ex2`. A-4 / B-1 / B-2 / A-3 are therefore still open exactly as §14.7 / §14.8 describe; this section adds nothing to them.
 
-### 17.2 NEW item — A-5: packed the output normalisation loop in `normalize_softmax_lse`
+### 17.2 NEW item — A-5: packed `mul.f32x2` in `normalize_softmax_lse` (sm_100 only; corrected 2026-12-14)
 
-**Not covered by §14.** A-4 covers the *reductions* (`reduce_max` / `reduce_sum`). FA4's `rescale_O` (`softmax.py`, `Softmax.rescale_O`) is a different loop: it scales the O accumulator, not a reduction.
+**Not covered by §14.** A-4 covers the *reductions* (`reduce_max` / `reduce_sum`). FA4's O rescale is a different loop: it scales the O accumulator, not a reduction.
+
+**FA4 reference implementation (measured):** `cute.arch.mul_packed_f32x2` occurs 8 times in the current tree, and the forward epilogues use it for exactly this loop — `flash_fwd_sm100.py` L3903 and L4004, `flash_fwd_mla_sm100.py` L3301, `flash_fwd_mla_1cta_sm100.py` L3562, plus four sites in `flash_bwd_sm100.py`. Note that every one of these files is an **sm_100** kernel; FA4 has no sm_120 kernel that uses a packed multiply.
 
 FA2's `normalize_softmax_lse` (`csrc/flash_attn/src/softmax.h`) ends with:
 
@@ -2135,14 +2139,15 @@ One `FMUL` per element on the O accumulator. On sm_100+ the same work can be two
 | Item | Detail |
 |---|---|
 | Location | `csrc/flash_attn/src/softmax.h` — `Softmax<kNRows>::normalize_softmax_lse`, inner `ni` loop |
-| sm_100+ path | `mul.f32x2` PTX inline asm, two columns per instruction; new `mul_f32x2` helper placed next to `fma_f32x2` in `utils.h` |
+| sm_100 path | `mul.rn.f32x2` PTX inline asm, two columns per instruction; new `mul_f32x2` helper placed next to `fma_f32x2` in `utils.h` |
+| sm_120 / sm_121 | **No SASS effect.** Measured (see §17.7): ptxas lowers `mul.rn.f32x2` to two scalar `FMUL` on sm_120 and sm_121. Within this fork's build targets (80/89/90/100/120/121) the only architecture where the packed form survives is sm_100, so a datacenter-only guard is simply `__CUDA_ARCH__ == 1000`; keeping the blanket `>= 1000` is also correct and merely compiles to scalar code on sm_120/121. |
 | sm_80/86/89/90 path | Unchanged scalar loop (binary identical) |
-| Guard | `#if __CUDA_ARCH__ >= 1000 && !defined(UNFUSE_FMA)` (same as A-2) |
+| Guard | Same macro family as A-2 (`UNFUSE_FMA` honoured) |
 | Precondition | `size<1>(acc_o_rowcol)` even — the same MMA-atom property A-2 already asserts; assert it here too |
-| SASS gate | New `a5` gate in `bench/check_sass_gates.py`: `FMUL.X2` present inside the `normalize_softmax_lse` symbols on sm_120 |
-| Expected effect | The loop runs once per row per kernel launch (not per KV block), so the absolute win is small. Worth taking only together with A-4, which touches the same file. |
+| SASS gate | On **sm_100**: `FMUL2` present inside the `normalize_softmax_lse` symbols. (The mnemonic is `FMUL2`, not `FMUL.X2` — an earlier draft of this row named a mnemonic that does not exist.) On sm_120 there is nothing to gate. |
+| Expected effect | The loop runs once per row per kernel launch (not per KV block), so the absolute win is small even on sm_100. On the operator's sm_120 GPU it is **zero**. Low value; take only with A-4 and only if a datacenter-Blackwell target matters. |
 
-**Not measured.** No benchmark was run; the "small absolute win" statement follows from the loop running once per launch rather than once per block, which is visible in the source but has not been timed.
+**Measured / not measured.** The SASS lowering in the table above was measured on 2026-12-14 with CUDA 13.4 `nvcc` (§17.7). **No benchmark was run.** The "small absolute win" statement follows from the loop running once per launch rather than once per block, which is visible in the source but has not been timed.
 
 ### 17.3 NEW item — A-6: `fadd_reduce` depends on `% 8 == 0`, which FA2's row length may not satisfy
 
@@ -2190,7 +2195,34 @@ Measured on the current tree; listed so a future sync round does not re-open the
 
 ### 17.6 Effect on the phase table
 
-No phase changes. A-5 is Phase 3 material (same file as A-4, same sm_100+ guard, benefit only measurable once Phase 0 exists). A-6 is a precondition on A-4, not a separate phase entry. D-1 is closed as a no-op.
+No change to the §14.7 phase table is made by this section. A-5 would be Phase 3 material (same file as A-4, benefit only measurable once Phase 0 exists), but §17.7 shows it has no SASS effect on sm_120/121, so it is **not** added to the phase table; it stays in this section as a low-value, datacenter-Blackwell-only option. A-6 is a precondition on A-4, not a separate phase entry. D-1 is closed as a no-op.
+
+### 17.7 CORRECTION (2026-12-14) — packed f32x2 instructions do not exist on sm_120 / sm_121
+
+Found while checking §17.2, and it affects items this section had accepted uncritically from §14.
+
+**Measurement.** A standalone probe (`mul.rn.f32x2`, `add.rn.f32x2`, `fma.rn.f32x2` each wrapped in PTX inline asm exactly as `utils.h::fma_f32x2` does) was compiled with CUDA 13.4 `nvcc -O3 -std=c++20 --use_fast_math` for three architectures and disassembled with `cuobjdump --dump-sass`:
+
+| PTX | sm_100 SASS | sm_120 SASS | sm_121 SASS |
+|---|---|---|---|
+| `fma.rn.f32x2` | `FFMA2` (packed) | two `FFMA` | two `FFMA` |
+| `add.rn.f32x2` | `FADD2` (packed) | two `FADD` | two `FADD` |
+| `mul.rn.f32x2` | `FMUL2` (packed) | two `FMUL` | two `FMUL` |
+
+On datacenter Blackwell (sm_100) the packed instruction survives. On consumer Blackwell (sm_120, sm_121 — the operator's RTX 5060 Ti is sm_120) ptxas splits every one of them into two scalar instructions.
+
+**Scope of this measurement.** It is a standalone probe, not the FA2 kernel. It agrees with the open question already recorded in `md/2.9.0_COMPLETE_TEST_AND_VALIDATION_GUIDE.md` §11 (lines 358–359 and 418–420: the `cuobjdump` dump of the real `.pyd` timed out, and a session summary had suggested the scalar lowering on sm_120). The real-kernel dump has **still** not been done. Whether the FA2 kernel's register allocation changes the outcome is unverified.
+
+**Consequences.**
+
+1. **A-2 (`scale_apply_exp2`).** If the probe generalises, A-2 is an ISA-level no-op on sm_120 and a real win only on sm_100. It is already applied and numerically validated, so nothing is reverted; the performance claim for sm_120 is what is in doubt.
+2. **A-4 (§14.2).** §14.2 states "Performance expectation: 1–3% on sm_120" and §14.7 makes the Phase-1 exit gate "packed max/add in reduction symbols on sm_120". Under this measurement both are unreachable on sm_120. A-4 remains worth doing for sm_100; its sm_120 expectation and gate need to be re-stated before Phase 1 is declared. §14.2 itself is left as written (history is not rewritten); this item is the correction of record.
+3. **A-5 (§17.2).** Corrected in place above: no SASS effect on sm_120/121.
+4. **`bench/check_sass_gates.py`.** The `a2` gate searches for the string `FFMA.X2` (line 43). The SASS mnemonic emitted on sm_100 is `FFMA2`, and no architecture measured here emits `FFMA.X2`. As written the gate cannot pass on any of sm_100 / sm_120 / sm_121. It has never been run to a pass in this fork; §6 of `AI/A1_A2_REFINEMENTS_PLAN.md` should be read with this in mind. Fixing the string (and deciding which arch the gate targets) is a precondition for the §14.7 Phase-1 exit.
+5. **B-1 / B-2.** Their §14.4 / §15.4 code uses `add.rm.ftz.f32x2` and `fma_f32x2`. The packed benefit is sm_100-only under the same measurement; the polynomial-for-SFU trade can still stand on sm_120 on its own, but that is untested.
+6. **Target-arch statement.** §3.2 and §5.2 describe the A-2 guard as `__CUDA_ARCH__ >= 1000` giving "packed FMA on sm_100+". The measured behaviour is: packed on sm_100, scalar on sm_120/121. The guard itself is harmless (scalar fallback is correct); only the description of its effect is wrong.
+
+**Open item.** Dump the SASS of the real `flash_attn_2_cuda` `.pyd` (the `scale_apply_exp2` instantiations, sm_100 and sm_120 sections) and record whether `FFMA2` appears. Until then every sm_120 claim for A-2 / A-4 / A-5 in this plan is unconfirmed, and the operator's GPU is sm_120.
 
 ---
 
