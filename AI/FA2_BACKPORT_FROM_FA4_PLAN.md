@@ -28,7 +28,10 @@ This plan defines five backport-from-FA4 optimizations, all of which preserve th
 | A-3 | `max_offset` bias scaffold on softmax exponent (default `0`, byte-identical) | 2 | Planned |
 | B-1 | `exp2` polynomial emulation switchover (Sollya minimax + packed asm) | 2 | Planned |
 | B-2 | `MUFU.EX2` + polynomial mixed mode on sm_100+ (3-parameter freq/res/start) | 2 | Planned |
+| A-5 | packed `mul.f32x2` in the `normalize_softmax_lse` output loop (sm_100+ guarded; see §17.2) | 3 | Planned |
 | C-1 | hdim-bucketed block-size retuning for sm_120 / sm_100 | 3 | Planned |
+
+A-4 (packed `fmax_reduce` / `fadd_reduce`, §14.2) belongs to Phase 1 and is listed in the §14.7 phase table rather than here.
 
 A-priority changes are arch-agnostic in their implementation guards: A-1 is enabled by template flag at the call site, A-2 falls back to plain FMA on sm_80/86/89/90 by `__CUDA_ARCH__` guard. No existing call-site outside this fork's `flash_fwd_kernel.h` is forced to change behavior.
 
@@ -760,7 +763,11 @@ See `md/2.9.2.post1_COMPLETE_TEST_AND_VALIDATION_GUIDE.md` for full details.
 - Plan B-1 commit (Sollya `POLY_EX2` polynomial + `exp2f_emu` / `exp2f_emu_x2`)
 - Plan B-2 commit (3-parameter mixed mode `Ex2EmuFreq` / `Ex2EmuRes` / `Ex2EmuStartFrg`)
 - Plan C-1 commit (`Flash_fwd_kernel_traits_blackwell` family + `FLASH_FWD_USE_BLACKWELL_TRAITS` gate)
+- Plan A-5 commit (packed `mul.f32x2` in `normalize_softmax_lse`; see §17.2) — only after A-4 lands in the same file
+- A-6 precondition on A-4 (`fadd_reduce` requires a row length that is a multiple of 8; see §17.3) — resolve before or with A-4
 - Validation results table (per §8) populated against the operator's RTX 5060 Ti
+
+Closed as no-op: D-1 (§17.4 — `1/sum` already lowers to `MUFU.RCP` under `--use_fast_math`; no reciprocal plan needed).
 
 ---
 
@@ -2089,6 +2096,101 @@ If Delta 1 causes accuracy regression beyond the widened threshold:
 
 The float parameter type is backward-compatible with any threshold value, so step 1 is a one-line-per-callsite change with no template surgery.
 
+
+
+
+---
+
+## 17. FA4 Sync Update (2026-12-14) — measured re-check against the current FA4 tree
+
+This section records a read-only comparison of the **current** `flash_attn/cute/` tree against the FA2 fork, run on 2026-12-14 with cutlass `v4.9.0` checked out. It adds only findings that are **not already covered** by §14 (2026-08-11 sync) or §15/§16; the overlap is stated explicitly per item so nothing is planned twice.
+
+### 17.1 Overlap check — what §14 already covers
+
+| FA4 facility | Where §14 already plans it | Status of that plan |
+|---|---|---|
+| packed `fadd_reduce` (`add_packed_f32x2`, 4-accumulator tree) | A-4, §14.2 (design) + §15.2 (code edit) | Planned, not applied |
+| packed `fmax_reduce` (3-input `fmax`) | A-4, §14.2 + §15.2 | Planned, not applied |
+| packed `add_round_down` / `sub_packed_f32x2` in the exp2 range reduction | §14.4 + §15.4 | Planned, not applied |
+| 3-parameter mixed mode (`Ex2EmuFreq` / `Ex2EmuRes` / `Ex2EmuStartFrg`) | B-2, §14.5 | Planned, not applied |
+| `max_offset` bias | A-3, §5.3 / §7.3 / §14.3 | Planned, not applied |
+| `rescale_threshold` semantics + max lagging | A-1, §14.1 / Delta 6 | **Applied** |
+
+Re-measured on 2026-12-14: FA2's `csrc/flash_attn/src/` still contains **zero** occurrences of `fmax_3way`, `add.f32x2`, `exp2f_emu` or `poly_ex2`. A-4 / B-1 / B-2 / A-3 are therefore still open exactly as §14.7 / §14.8 describe; this section adds nothing to them.
+
+### 17.2 NEW item — A-5: packed the output normalisation loop in `normalize_softmax_lse`
+
+**Not covered by §14.** A-4 covers the *reductions* (`reduce_max` / `reduce_sum`). FA4's `rescale_O` (`softmax.py`, `Softmax.rescale_O`) is a different loop: it scales the O accumulator, not a reduction.
+
+FA2's `normalize_softmax_lse` (`csrc/flash_attn/src/softmax.h`) ends with:
+
+```cpp
+float scale = !Is_dropout ? inv_sum : inv_sum * rp_dropout;
+#pragma unroll
+for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) { acc_o_rowcol(mi, ni) *= scale; }
+```
+
+One `FMUL` per element on the O accumulator. On sm_100+ the same work can be two elements per `mul.f32x2`, guarded exactly like A-2 (`#if __CUDA_ARCH__ >= 1000 && !defined(UNFUSE_FMA)`), with the same `static_assert(N1 % 2 == 0)` that `scale_apply_exp2` now carries.
+
+| Item | Detail |
+|---|---|
+| Location | `csrc/flash_attn/src/softmax.h` — `Softmax<kNRows>::normalize_softmax_lse`, inner `ni` loop |
+| sm_100+ path | `mul.f32x2` PTX inline asm, two columns per instruction; new `mul_f32x2` helper placed next to `fma_f32x2` in `utils.h` |
+| sm_80/86/89/90 path | Unchanged scalar loop (binary identical) |
+| Guard | `#if __CUDA_ARCH__ >= 1000 && !defined(UNFUSE_FMA)` (same as A-2) |
+| Precondition | `size<1>(acc_o_rowcol)` even — the same MMA-atom property A-2 already asserts; assert it here too |
+| SASS gate | New `a5` gate in `bench/check_sass_gates.py`: `FMUL.X2` present inside the `normalize_softmax_lse` symbols on sm_120 |
+| Expected effect | The loop runs once per row per kernel launch (not per KV block), so the absolute win is small. Worth taking only together with A-4, which touches the same file. |
+
+**Not measured.** No benchmark was run; the "small absolute win" statement follows from the loop running once per launch rather than once per block, which is visible in the source but has not been timed.
+
+### 17.3 NEW item — A-6: `fadd_reduce` depends on `% 8 == 0`, which FA2's row length may not satisfy
+
+**Not covered by §14.** §14.2 / §15.2 describe the packed fadd reduction as "8 elements per iteration" without stating the precondition FA4 actually enforces.
+
+FA4's `utils.fadd_reduce` begins with:
+
+```python
+if const_expr(arch < 100 or cute.size(x.shape) % 8 != 0):
+    # scalar: x.reduce(cute.ReductionOp.ADD, init_val, 0)
+```
+
+and only enters the packed path when the row length is a **multiple of 8**. FA2's `thread_reduce_` iterates `ni` over `size<1>(tensor)`, whose value depends on `kBlockN` and the MMA atom. Before A-4 is implemented, the port must either (a) prove every instantiated `size<1>` is a multiple of 8, or (b) reproduce FA4's fallback branch. Silently applying the 8-wide loop to a row length that is not a multiple of 8 would skip the tail elements.
+
+| Item | Detail |
+|---|---|
+| Action on A-4 | Keep §14.2's design, but add the `% 8 == 0` precondition to its acceptance criteria, and keep a scalar tail loop for the remaining elements |
+| Verification | `static_assert` per instantiation is not possible for a runtime-variable row length; use a `if constexpr (N1 % 8 == 0)` split with the existing scalar path as the `else`, mirroring FA4 |
+| SASS gate | The `a4` gate must be skipped (not failed) on instantiations that take the fallback branch |
+
+This is a **correction / precondition** for A-4, not a new plan.
+
+### 17.4 NEW item — D-1: FA4's `1/sum` is already what FA2 emits; do not add a separate reciprocal plan
+
+**Negative finding, recorded so it is not re-proposed.** FA4's `finalize` uses `cute.arch.rcp_approx(row_sum[r])`. FA2 reads like a full-precision divide (`1.f / sum`), which suggests a potential optimization — but a cubin probe compiled with FA2's actual flags (`-O3 --use_fast_math -arch=sm_120`) shows nvcc already lowers it:
+
+```
+/*00a0*/  @P0 MUFU.LG2 R12, R0 ;
+/*00e0*/      MUFU.RCP R10, R0 ;
+```
+
+`MUFU.RCP` is the same instruction `rcp_approx` requests, and `__logf` is already `MUFU.LG2`. There is nothing to change in `normalize_softmax_lse`'s reciprocal or logarithm. Recording this prevents a future round from spending a commit on an no-op.
+
+### 17.5 NEW item — out of scope: FA4 facilities with no FA2 counterpart
+
+Measured on the current tree; listed so a future sync round does not re-open them.
+
+| FA4 facility | Why it cannot be ported to FA2 |
+|---|---|
+| `SoftmaxSm100.update_row_max_precomputed` (`flash_fwd_sm100.py` L3279–3338, `tcgen05.ld.red` hardware row max) | FA2's forward is built on `SM80_16x8x16` MMA + `cp.async`; there is no TMEM load path and therefore no hardware max during the S load. |
+| `SoftmaxSm100.update_row_sum_quantized_streaming` (sums the quantized P that PV consumes) | FA2 has no quantized-P path (fp16/bf16 only); the FP32 P never leaves registers. |
+| `apply_score_mod_inner` / `apply_score_mod_bwd_inner` (819 lines incl. block-sparse hooks) | Tracked separately as §13.3 (block sparsity and mask/score modifier hooks). |
+| `floor_if_packed`, MXFP8 quantisation helpers | FA2 has no MXFP8 path; tracked as §13.1 (FP8 forward) at most. |
+| `Softmax.finalize` / `rescale_O` split into two passes | A structural refactor of `normalize_softmax_lse`, not an instruction-level win. §14 does not plan it and neither does this section. |
+
+### 17.6 Effect on the phase table
+
+No phase changes. A-5 is Phase 3 material (same file as A-4, same sm_100+ guard, benefit only measurable once Phase 0 exists). A-6 is a precondition on A-4, not a separate phase entry. D-1 is closed as a no-op.
 
 ---
 
