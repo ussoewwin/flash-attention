@@ -41,6 +41,16 @@ with open("README.md", "r", encoding="utf-8") as fh:
 # ninja build does not work unless include_dirs are abs path
 this_dir = os.path.dirname(os.path.abspath(__file__))
 
+# CCCL (libcu++) headers ship under <CUDA>/include on older toolkits but under
+# <CUDA>/include/cccl from CUDA 13.x. CUTLASS includes <cuda/std/cmath>, so add the
+# cccl root only when it exists; otherwise the historical include path is kept as is.
+def _cccl_include_dirs():
+    if CUDA_HOME is None:
+        return []
+    candidate = Path(CUDA_HOME) / "include" / "cccl"
+    return [candidate] if candidate.is_dir() else []
+
+
 BUILD_TARGET = os.environ.get("BUILD_TARGET", "auto")
 
 print(f"\n[FlashAttention Build] PyTorch version: {torch.__version__}")
@@ -539,6 +549,7 @@ if not SKIP_CUDA_BUILD and not IS_ROCM:
                 Path(this_dir) / "csrc" / "flash_attn",
                 Path(this_dir) / "csrc" / "flash_attn" / "src",
                 Path(this_dir) / "csrc" / "cutlass" / "include",
+                *_cccl_include_dirs(),
             ],
         )
     )
