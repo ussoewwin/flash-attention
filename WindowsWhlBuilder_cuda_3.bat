@@ -7,6 +7,12 @@ rem Optional args (repeatable): FORCE_CXX11_ABI TRUE|FALSE   CUDA_ARCH 80;89;90;
 rem For torch 2.11+cu130, ensure that python has torch.version.cuda major 13 (rename step uses it).
 rem =============================================================================
 setlocal enabledelayedexpansion
+rem cl.exe prints its /showIncludes notes from the Japanese MSVC resources in
+rem CP932. Keep the console in CP932 while this script runs so they stay readable,
+rem and restore the previous code page at the end.
+for /f "tokens=2 delims=:" %%c in ('chcp') do set "_prev_cp=%%c"
+set "_prev_cp=%_prev_cp: =%"
+chcp 932 >nul
 
 set MAX_JOBS=5
 
@@ -91,5 +97,6 @@ for %%i in (%dist_dir%\*.whl) do (
     rem continue
 )
 
+if defined _prev_cp chcp %_prev_cp% >nul
 goto :buildFinalize
 :end
