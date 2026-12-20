@@ -76,6 +76,12 @@ rem (setup.py get_wheel_url uses cu{major} for 13+; this rename uses full cuda r
 rem such as cu124torch2.11.0cxx11abiFALSE or cu130torch2.11.0cxx11abiFALSE
 for /f "delims=" %%i in ('python -c "import sys; from packaging.version import parse; import torch; python_version = f'cp{sys.version_info.major}{sys.version_info.minor}'; cxx11_abi=str(torch._C._GLIBCXX_USE_CXX11_ABI).upper(); torch_cuda_version = parse(torch.version.cuda); cuda_version = \"\".join(map(str, torch_cuda_version.release)); torch_version_raw = parse(torch.__version__); torch_version = \".\".join(map(str, torch_version_raw.release)); wheel_filename = f'cu{cuda_version}torch{torch_version}cxx11abi{cxx11_abi}'; print(wheel_filename);"') do set wheel_filename=%%i
 
+rem An empty wheel_filename (the python probe failed) must not produce a
+rem '+.blackwell' wheel name, which pip rejects as an invalid version.
+if not defined wheel_filename (
+    echo ERROR: could not determine the wheel tag ^(python probe failed^); leaving the wheel name unchanged 1>&2
+    goto :buildFinalize
+)
 set tmpname=%wheel_filename%.blackwell
 
 
