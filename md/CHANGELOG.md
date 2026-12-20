@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.5 - 2026-12-21
+
+- **Summary:** Fork release **v1.8.5** / package `flash_attn` 2.9.2.post3 - CUTLASS submodule upgrade to **v4.9.0** plus the CUDA 13.x CCCL include fix it required:
+  - **CUTLASS submodule upgrade (`v4.9.0`):** `csrc/cutlass` moved from `v4.6.2` (`6c65a175`, 2026-08-05) to `v4.9.0` (`0383f97e`, 2026-12-02). FA2 uses only `cutlass/{cutlass,array,numeric_conversion,numeric_types,layout}.h` and `cute/tensor.hpp` (types and conversions; no CUTLASS GEMM mainloop), and all 96 `.cu` translation units under `csrc/flash_attn/src` compile against the new headers with the fork's nvcc flags.
+  - **CCCL include root (`setup.py` / `setup2.py`):** CUTLASS v4.9.0 includes `<cuda/std/cmath>`, but CUDA 13.x ships libcu++ under `<CUDA>/include/cccl` instead of `<CUDA>/include`, so the host compile of `flash_api.cpp` failed with `C1083`. A `_cccl_include_dirs()` helper adds that root only when the directory exists, leaving toolkits that keep the headers at `<CUDA>/include` unchanged.
+  - **Windows console code page (`WindowsWhlBuilder_cuda*.bat`):** `cl.exe` prints its `/showIncludes` note from the Japanese MSVC resources in CP932; the builders now switch the console to CP932 for the build and restore the previous code page at the end, so the notes read `メモ: インクルード ファイル:` instead of `??: ?????? ????:`.
+- **Release notes:** [v1.8.5 Release (GitHub)](https://github.com/ussoewwin/flash-attention/releases/tag/v1.8.5)
+
 ## v1.8.4 - 2026-12-06
 
 - **Summary:** Fork release **v1.8.4** / package **`flash_attn` 2.9.2.post3** - upstream sync merge (`a3a9dfa9` -> `cee70605`, 72 commits, landed 2026-10-29 -> 2026-12-04). This round delivers the largest FA2 improvement set since the fork began tracking upstream:
