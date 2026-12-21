@@ -374,18 +374,6 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
         // if (cute::thread0()) { print(tOrP); }
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-
-        // Split-fp16 residual of P: P ~= rP + rP_lo, rP_lo = Element(acc_s - float(rP)).
-        // A second gemm_rs with rP_lo adds back the precision lost when P is rounded to fp16.
-        if constexpr (!Is_dropout) {
-            Tensor rP_lo = make_fragment_like(rP);
-            #pragma unroll
-            for (int i = 0; i < size(acc_s); ++i) {
-                rP_lo(i) = Element(float(acc_s(i)) - float(rP(i)));
-            }
-            Tensor tOrP_lo = make_tensor(rP_lo.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP_lo.layout()));
-            FLASH_NAMESPACE::gemm_rs(acc_o, tOrP_lo, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-        }
         // if (cute::thread0()) { print(scores); }
 
         // This check is at the end of the loop since we always have at least 1 iteration
@@ -447,18 +435,6 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         // if using m16n8k16 or (4, MMA_M, MMA_N) if using m16n8k8.
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-
-        // Split-fp16 residual of P: P ~= rP + rP_lo, rP_lo = Element(acc_s - float(rP)).
-        // A second gemm_rs with rP_lo adds back the precision lost when P is rounded to fp16.
-        if constexpr (!Is_dropout) {
-            Tensor rP_lo = make_fragment_like(rP);
-            #pragma unroll
-            for (int i = 0; i < size(acc_s); ++i) {
-                rP_lo(i) = Element(float(acc_s(i)) - float(rP(i)));
-            }
-            Tensor tOrP_lo = make_tensor(rP_lo.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP_lo.layout()));
-            FLASH_NAMESPACE::gemm_rs(acc_o, tOrP_lo, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-        }
     }
 
     // Epilogue
@@ -962,18 +938,6 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
 
-        // Split-fp16 residual of P: P ~= rP + rP_lo, rP_lo = Element(acc_s - float(rP)).
-        // A second gemm_rs with rP_lo adds back the precision lost when P is rounded to fp16.
-        {
-            Tensor rP_lo = make_fragment_like(rP);
-            #pragma unroll
-            for (int i = 0; i < size(acc_s); ++i) {
-                rP_lo(i) = Element(float(acc_s(i)) - float(rP(i)));
-            }
-            Tensor tOrP_lo = make_tensor(rP_lo.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP_lo.layout()));
-            FLASH_NAMESPACE::gemm_rs(acc_o, tOrP_lo, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-        }
-
         // This check is at the end of the loop since we always have at least 1 iteration
         if (n_masking_steps > 1 && n_block <= n_block_min) {
             --n_block;
@@ -1038,18 +1002,6 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
 
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-
-        // Split-fp16 residual of P: P ~= rP + rP_lo, rP_lo = Element(acc_s - float(rP)).
-        // A second gemm_rs with rP_lo adds back the precision lost when P is rounded to fp16.
-        {
-            Tensor rP_lo = make_fragment_like(rP);
-            #pragma unroll
-            for (int i = 0; i < size(acc_s); ++i) {
-                rP_lo(i) = Element(float(acc_s(i)) - float(rP(i)));
-            }
-            Tensor tOrP_lo = make_tensor(rP_lo.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP_lo.layout()));
-            FLASH_NAMESPACE::gemm_rs(acc_o, tOrP_lo, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-        }
     }
 
     // Epilogue
