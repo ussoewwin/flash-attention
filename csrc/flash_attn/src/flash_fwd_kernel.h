@@ -53,6 +53,54 @@ __forceinline__ __device__ auto get_lse_tile(const Params &params, const int bid
 }
 
 
+template <typename ElementT, typename TensorS, typename TensorO, typename TensorV>
+__forceinline__ __device__ void add_top1_residual(TensorS &acc_s, TensorO &acc_o, TensorV sV) {
+    // P is rounded to fp16 before the PV gemm. The largest rounding residual in each row
+    // (e = p - fp16(p), by |e|) is recovered here with one scalar multiply by the matching V row.
+    // The per-thread candidates are merged across the four lanes that share the row (quad).
+    Tensor s_rc = make_tensor(acc_s.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_s.layout()));
+    Tensor o_rc = make_tensor(acc_o.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(acc_o.layout()));
+    const int lane = int(threadIdx.x % 32);
+    const int colbase = (lane % 4) * 2;
+    #pragma unroll
+    for (int mi = 0; mi < size<0, 1>(s_rc); ++mi) {
+        #pragma unroll
+        for (int i = 0; i < size<0, 0>(s_rc); ++i) {
+            float best = -1.0f, be = 0.0f;
+            int bcol = 0;
+            #pragma unroll
+            for (int nj = 0; nj < size<1, 1>(s_rc); ++nj) {
+                #pragma unroll
+                for (int j = 0; j < size<1, 0>(s_rc); ++j) {
+                    const float v = s_rc(make_coord(i, mi), make_coord(j, nj));
+                    const float e = v - float(ElementT(v));
+                    const float a = fabsf(e);
+                    if (a > best || (a == best && colbase + nj * 8 + j < bcol)) {
+                        best = a; be = e; bcol = colbase + nj * 8 + j;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 1; off < 4; off <<= 1) {
+                const float oa = __shfl_xor_sync(0xffffffffu, best, off);
+                const float oe = __shfl_xor_sync(0xffffffffu, be, off);
+                const int oc = __shfl_xor_sync(0xffffffffu, bcol, off);
+                if (oa > best || (oa == best && oc < bcol)) { best = oa; be = oe; bcol = oc; }
+            }
+            if (best > 0.0f) {
+                #pragma unroll
+                for (int njo = 0; njo < size<1, 1>(o_rc); ++njo) {
+                    #pragma unroll
+                    for (int jo = 0; jo < size<1, 0>(o_rc); ++jo) {
+                        const int d = colbase + njo * 8 + jo;
+                        o_rc(make_coord(i, mi), make_coord(jo, njo)) += be * float(sV(bcol, d));
+                    }
+                }
+            }
+        }
+    }
+}
+
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params>
 inline __device__ void compute_attn_1rowblock(const Params &params, const int bidb, const int bidh, const int m_block) {
 
@@ -374,6 +422,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
         // if (cute::thread0()) { print(tOrP); }
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+        if constexpr (!Is_dropout && (Kernel_traits::kHeadDim == 32 || Kernel_traits::kHeadDim == 192)) { FLASH_NAMESPACE::add_top1_residual<Element>(acc_s, acc_o, sV); }
         // if (cute::thread0()) { print(scores); }
 
         // This check is at the end of the loop since we always have at least 1 iteration
@@ -435,6 +484,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         // if using m16n8k16 or (4, MMA_M, MMA_N) if using m16n8k8.
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+        if constexpr (!Is_dropout && (Kernel_traits::kHeadDim == 32 || Kernel_traits::kHeadDim == 192)) { FLASH_NAMESPACE::add_top1_residual<Element>(acc_s, acc_o, sV); }
     }
 
     // Epilogue
@@ -937,6 +987,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
 
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+        if constexpr (Kernel_traits::kHeadDim == 32 || Kernel_traits::kHeadDim == 192) { FLASH_NAMESPACE::add_top1_residual<Element>(acc_s, acc_o, sV); }
 
         // This check is at the end of the loop since we always have at least 1 iteration
         if (n_masking_steps > 1 && n_block <= n_block_min) {
@@ -1002,6 +1053,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         Tensor tOrP = make_tensor(rP.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Kernel_traits::TiledMma>(rP.layout()));
 
         FLASH_NAMESPACE::gemm_rs(acc_o, tOrP, tOrVt, tOsVt, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+        if constexpr (Kernel_traits::kHeadDim == 32 || Kernel_traits::kHeadDim == 192) { FLASH_NAMESPACE::add_top1_residual<Element>(acc_s, acc_o, sV); }
     }
 
     // Epilogue
