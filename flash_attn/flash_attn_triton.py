@@ -46,7 +46,8 @@ import triton
 import triton.language as tl
 
 
-# Disabling autotune for now, set num_warps=4 if headdim=64 and num_warps=8 if headdim=128
+# Disabling autotune for now. num_warps=4 is used for all head dimensions: with num_warps=8 the
+# forward kernel returned wrong values (measured with Triton 3.8.0 at head dim 64 and 128).
 # @triton.autotune(
 #     configs=[
 #         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=4, num_stages=1),
@@ -648,7 +649,24 @@ def init_to_zero(name):
             num_stages=1,
             pre_hook=init_to_zero("DQ"),
         ),
-        # Other configs seem to give wrong results when seqlen_q % 128 != 0, disabling them for now
+        # Fallback tile sizes for GPUs whose shared-memory budget cannot fit BLOCK_M=BLOCK_N=128
+        # (e.g. RTX 5060 Ti: 101,376 B limit; the 128-wide configs need 114,688 B at head dim 64
+        # and 196,608 B at head dim 128). Triton's autotuner skips configs that raise
+        # OutOfResources. Verified correct on Triton 3.8.0: head dim 32/64/128, seqlen 37..256,
+        # causal and non-causal.
+        triton.Config(
+            {"BLOCK_M": 64, "BLOCK_N": 64, "SEQUENCE_PARALLEL": False},
+            num_warps=8,
+            num_stages=1,
+            pre_hook=init_to_zero("DQ"),
+        ),
+        triton.Config(
+            {"BLOCK_M": 64, "BLOCK_N": 64, "SEQUENCE_PARALLEL": True},
+            num_warps=8,
+            num_stages=1,
+            pre_hook=init_to_zero("DQ"),
+        ),
+        # Remaining disabled configs (earlier Triton versions gave wrong results when seqlen_q % 128 != 0):
         # # Kernel is buggy (give wrong result) if we set BLOCK_m=128, BLOCK_n=64, num_warps=*4*
         # triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "SEQUENCE_PARALLEL": False}, num_warps=8, num_stages=1, pre_hook=init_to_zero('DQ')),
         # triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "SEQUENCE_PARALLEL": True}, num_warps=8, num_stages=1, pre_hook=init_to_zero('DQ')),
@@ -847,7 +865,9 @@ def _flash_attn_forward(q, k, v, bias=None, causal=False, softmax_scale=None):
 
     BLOCK_HEADDIM = max(triton.next_power_of_2(d), 16)
     BLOCK = 128
-    num_warps = 4 if d <= 64 else 8
+    # num_warps=4 for all head dimensions: num_warps=8 returned wrong values with this kernel
+    # (measured with Triton 3.8.0: head dim 64 max_abs 0.43, head dim 128 max_abs 0.49).
+    num_warps = 4
     grid = lambda META: (triton.cdiv(seqlen_q, META["BLOCK_M"]), batch * nheads)
     _fwd_kernel[grid](
         q,
